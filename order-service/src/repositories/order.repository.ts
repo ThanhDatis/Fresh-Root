@@ -19,8 +19,19 @@ async function findById(
   return OrderModel.findById(id);
 }
 
-async function deleteById(id: string | Types.ObjectId): Promise<void> {
-  await OrderModel.deleteOne({ _id: id });
+// Nháp của 1 nhân viên, cũ trước mới sau — đúng thứ tự các tab hóa đơn tại POS
+async function findDraftsByEmployeeId(
+  employeeId: string,
+): Promise<OrderDocument[]> {
+  return OrderModel.find({ employeeId, status: 'draft' }).sort({
+    createdAt: 1,
+  });
+}
+
+// Xóa có điều kiện status: 'draft' — nếu đơn vừa bị chuyển sang confirming bởi request khác thì không xóa
+async function deleteDraftById(id: string | Types.ObjectId): Promise<boolean> {
+  const result = await OrderModel.deleteOne({ _id: id, status: 'draft' });
+  return result.deletedCount > 0;
 }
 
 async function existsByCustomerId(
@@ -47,7 +58,8 @@ async function findOneAndUpdateVersioned(
 export const orderRepository = {
   create,
   findById,
-  deleteById,
+  findDraftsByEmployeeId,
+  deleteDraftById,
   existsByCustomerId,
   findOneAndUpdateVersioned,
 };
