@@ -19,6 +19,7 @@ function rateLimitHandler(_req: Request, res: Response): void {
   const body: ApiErrorResponse = {
     success: false,
     message: 'Quá nhiều yêu cầu, vui lòng thử lại sau',
+    code: 'AUTH_TOO_MANY_REQUESTS',
   };
   res.status(429).json(body);
 }

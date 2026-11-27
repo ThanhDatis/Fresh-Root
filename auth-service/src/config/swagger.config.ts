@@ -218,6 +218,11 @@ const swaggerSpec = swaggerJSDoc({
           properties: {
             success: { type: 'boolean', example: false },
             message: { type: 'string' },
+            code: {
+              type: 'string',
+              example: 'AUTH_TOKEN_EXPIRED',
+              description: 'Mã lỗi nghiệp vụ — client rẽ nhánh theo field này',
+            },
             errors: {
               type: 'array',
               items: {

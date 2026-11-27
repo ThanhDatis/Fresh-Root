@@ -29,6 +29,8 @@ export interface ApiError {
 export interface ApiErrorResponse {
   success: false;
   message: string;
+  // Mã lỗi nghiệp vụ (VD AUTH_TOKEN_EXPIRED) — client rẽ nhánh theo field này thay vì so message
+  code?: string;
   errors?: ApiError[];
   requestId?: string;
 }
