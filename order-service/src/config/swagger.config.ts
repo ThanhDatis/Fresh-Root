@@ -32,6 +32,11 @@ const swaggerSpec = swaggerJSDoc({
           properties: {
             success: { type: 'boolean', example: false },
             message: { type: 'string' },
+            code: {
+              type: 'string',
+              example: 'ORDER_NOT_FOUND',
+              description: 'Mã lỗi nghiệp vụ — FE rẽ nhánh theo field này',
+            },
             errors: {
               type: 'array',
               items: {
@@ -53,6 +58,161 @@ const swaggerSpec = swaggerJSDoc({
             limit: { type: 'integer' },
             totalItems: { type: 'integer' },
             totalPages: { type: 'integer' },
+          },
+        },
+
+        // ---------- Order ----------
+        OrderItem: {
+          type: 'object',
+          properties: {
+            _id: {
+              type: 'string',
+              description:
+                'Dùng làm _id khi sửa nháp và orderItemId khi trả hàng',
+            },
+            productId: { type: 'string' },
+            productNameSnapshot: { type: 'string' },
+            barcodeSnapshot: { type: 'string' },
+            unitName: { type: 'string', example: 'Thùng' },
+            unitPriceSnapshot: { type: 'number' },
+            quantity: { type: 'number', example: 2 },
+            lineDiscount: { type: 'number' },
+            lineTotal: {
+              type: 'number',
+              description: 'round(unitPriceSnapshot × quantity) − lineDiscount',
+            },
+            allocatedOrderDiscount: {
+              type: 'number',
+              description: 'Phần giảm giá hóa đơn phân bổ vào dòng',
+            },
+            finalLineTotal: {
+              type: 'number',
+              description: 'Số tiền khách thực trả cho dòng',
+            },
+            returnedQuantity: { type: 'number' },
+            refundedAmount: { type: 'number' },
+          },
+        },
+        Order: {
+          type: 'object',
+          properties: {
+            _id: { type: 'string' },
+            orderCode: {
+              type: 'string',
+              example: 'HD0001',
+              description: 'Chỉ có sau khi xác nhận thanh toán',
+            },
+            status: {
+              type: 'string',
+              enum: ['draft', 'confirming', 'completed', 'cancelled'],
+            },
+            returnStatus: { type: 'string', enum: ['none', 'partial', 'full'] },
+            saleMode: { type: 'string', enum: ['quick', 'normal', 'delivery'] },
+            customerId: { type: 'string', nullable: true },
+            customerNameSnapshot: { type: 'string' },
+            employeeId: { type: 'string' },
+            employeeNameSnapshot: { type: 'string' },
+            items: {
+              type: 'array',
+              items: { $ref: '#/components/schemas/OrderItem' },
+            },
+            subtotal: { type: 'number' },
+            orderDiscount: { type: 'number' },
+            totalAmount: { type: 'number' },
+            paymentMethod: { type: 'string', enum: ['cash', 'bank_transfer'] },
+            fundType: { type: 'string', enum: ['cash', 'bank'] },
+            amountReceived: { type: 'number' },
+            changeAmount: { type: 'number' },
+            note: { type: 'string' },
+            cancelReason: { type: 'string' },
+            cancelledBy: { type: 'string' },
+            cancelledAt: { type: 'string', format: 'date-time' },
+            confirmedAt: { type: 'string', format: 'date-time' },
+            createdAt: { type: 'string', format: 'date-time' },
+            updatedAt: { type: 'string', format: 'date-time' },
+          },
+        },
+        OrderItemInput: {
+          type: 'object',
+          required: ['productId', 'unitName', 'quantity'],
+          properties: {
+            productId: { type: 'string' },
+            unitName: { type: 'string', example: 'Thùng' },
+            quantity: {
+              type: 'number',
+              example: 2,
+              description: '> 0, tối đa 3 chữ số thập phân',
+            },
+            lineDiscount: {
+              type: 'integer',
+              minimum: 0,
+              default: 0,
+              description: 'VNĐ, không vượt thành tiền của dòng',
+            },
+          },
+        },
+        OrderCreateRequest: {
+          type: 'object',
+          required: ['saleMode'],
+          properties: {
+            saleMode: { type: 'string', enum: ['quick', 'normal', 'delivery'] },
+            customerId: { type: 'string', nullable: true },
+            note: { type: 'string' },
+            orderDiscount: {
+              type: 'integer',
+              minimum: 0,
+              default: 0,
+              description: 'VNĐ, không vượt tổng tiền hàng',
+            },
+            items: {
+              type: 'array',
+              maxItems: 200,
+              default: [],
+              items: { $ref: '#/components/schemas/OrderItemInput' },
+            },
+          },
+        },
+        OrderUpdateRequest: {
+          type: 'object',
+          description: 'Gửi ít nhất 1 field',
+          properties: {
+            saleMode: { type: 'string', enum: ['quick', 'normal', 'delivery'] },
+            customerId: {
+              type: 'string',
+              nullable: true,
+              description: 'null = bỏ chọn khách',
+            },
+            note: { type: 'string' },
+            orderDiscount: { type: 'integer', minimum: 0 },
+            items: {
+              type: 'array',
+              maxItems: 200,
+              items: {
+                allOf: [
+                  { $ref: '#/components/schemas/OrderItemInput' },
+                  {
+                    type: 'object',
+                    properties: {
+                      _id: {
+                        type: 'string',
+                        description: 'Có = dòng cũ, không có = dòng mới',
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+        OrderResponse: {
+          type: 'object',
+          properties: {
+            success: { type: 'boolean', example: true },
+            message: { type: 'string' },
+            data: {
+              type: 'object',
+              properties: { order: { $ref: '#/components/schemas/Order' } },
+            },
           },
         },
 

@@ -19,6 +19,18 @@ export type PaymentMethod = (typeof PAYMENT_METHODS)[number];
 export const FUND_TYPES = ['cash', 'bank'] as const;
 export type FundType = (typeof FUND_TYPES)[number];
 
+// Quỹ nhận tiền suy ra từ hình thức thanh toán — FE không gửi fundType
+export const FUND_TYPE_BY_PAYMENT_METHOD = {
+  cash: 'cash',
+  bank_transfer: 'bank',
+} as const satisfies Record<PaymentMethod, FundType>;
+
+// Giới hạn số dòng của 1 hóa đơn — chặn payload bất thường
+export const ORDER_MAX_ITEMS = 200;
+
+// Token cấp trước khi auth-service bổ sung fullName không có tên nhân viên
+export const EMPLOYEE_NAME_FALLBACK = 'Không rõ';
+
 // ---------- Return ----------
 export const RETURN_REASONS = [
   'defective',
