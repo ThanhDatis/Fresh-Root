@@ -184,6 +184,21 @@ async function updateGroupByIds(
   };
 }
 
+// Số liệu tổng hợp sau khi confirm: $inc nguyên tử (không đọc-rồi-ghi), $max để lastPurchaseAt không bị lùi
+async function recordPurchase(
+  id: string | Types.ObjectId,
+  amount: number,
+  purchasedAt: Date,
+): Promise<void> {
+  await CustomerModel.updateOne(
+    { _id: id },
+    {
+      $inc: { totalSpent: amount, orderCount: 1 },
+      $max: { lastPurchaseAt: purchasedAt },
+    },
+  );
+}
+
 export const customerRepository = {
   create,
   findById,
@@ -194,4 +209,5 @@ export const customerRepository = {
   list,
   search,
   updateGroupByIds,
+  recordPurchase,
 };

@@ -1,0 +1,711 @@
+import mongoose, { Types } from 'mongoose';
+
+import {
+  productServiceClient,
+  ProductServiceResponseError,
+  ProductServiceUnavailableError,
+  type ProductWithUnits,
+  type StockAdjustItem,
+} from '../clients/productService.client';
+import { logger } from '../config/logger.config';
+import {
+  EMPLOYEE_NAME_FALLBACK,
+  FUND_TYPE_BY_PAYMENT_METHOD,
+} from '../constants/order.constants';
+import { AppError } from '../errors/AppError';
+import type { IOrder, IOrderItem } from '../models/order.model';
+import { customerRepository } from '../repositories/customer.repository';
+import {
+  orderRepository,
+  type OrderDocument,
+} from '../repositories/order.repository';
+import type { ApiError } from '../types/apiResponse.types';
+import { allocateOrderDiscount, calcGrossAmount } from '../utils/money';
+import type { ServiceCallContext } from '../utils/requestContext';
+import { generateCode } from '../utils/sequence';
+import type {
+  ConfirmOrderInput,
+  CreateOrderInput,
+  NewOrderItemInput,
+  UpdateOrderInput,
+} from '../validations/order.validation';
+
+type RequestUser = NonNullable<Express.Request['user']>;
+
+// Phần "đóng băng" của 1 dòng: lấy từ product-service khi thêm dòng, sau đó KHÔNG đổi nữa
+type ItemSnapshot = Pick<
+  IOrderItem,
+  | '_id'
+  | 'productId'
+  | 'productNameSnapshot'
+  | 'barcodeSnapshot'
+  | 'unitName'
+  | 'unitPriceSnapshot'
+>;
+
+interface ResolvedCustomer {
+  customerId: Types.ObjectId;
+  customerNameSnapshot: string;
+}
+
+interface OrderTotals {
+  items: IOrderItem[];
+  subtotal: number;
+  totalAmount: number;
+}
+
+function validationError(errors: ApiError[]): AppError {
+  return new AppError(400, 'Dữ liệu không hợp lệ', 'VALIDATION_FAILED', errors);
+}
+
+// ---------- Lấy dữ liệu sản phẩm ----------
+
+// Gọi song song, mỗi productId chỉ gọi 1 lần (1 sản phẩm có thể xuất hiện ở nhiều dòng khác đơn vị)
+async function fetchProducts(
+  productIds: string[],
+  context: ServiceCallContext,
+): Promise<Map<string, ProductWithUnits | null>> {
+  const uniqueIds = [...new Set(productIds)];
+  try {
+    const products = await Promise.all(
+      uniqueIds.map((id) => productServiceClient.getProductById(id, context)),
+    );
+    return new Map(uniqueIds.map((id, index) => [id, products[index] ?? null]));
+  } catch (error) {
+    if (error instanceof ProductServiceUnavailableError) {
+      throw new AppError(
+        503,
+        'Không kết nối được product-service, vui lòng thử lại',
+        'PRODUCT_SERVICE_UNAVAILABLE',
+      );
+    }
+    if (error instanceof ProductServiceResponseError) {
+      throw new AppError(
+        502,
+        'product-service trả lỗi khi lấy thông tin sản phẩm',
+        'PRODUCT_SERVICE_ERROR',
+      );
+    }
+    throw error;
+  }
+}
+
+// Snapshot cho dòng mới — giá luôn lấy từ product-service, KHÔNG BAO GIỜ tin giá FE gửi lên
+function createSnapshot(
+  item: Pick<NewOrderItemInput, 'productId' | 'unitName'>,
+  product: ProductWithUnits | null,
+  index: number,
+): ItemSnapshot {
+  if (!product) {
+    throw new AppError(
+      422,
+      'Không tìm thấy sản phẩm',
+      'ORDER_PRODUCT_NOT_FOUND',
+      [
+        {
+          field: `items.${index}.productId`,
+          message: 'Sản phẩm không tồn tại',
+        },
+      ],
+    );
+  }
+  if (product.product.status !== 'active') {
+    throw new AppError(
+      422,
+      `Sản phẩm "${product.product.name}" đã ngừng bán`,
+      'ORDER_PRODUCT_INACTIVE',
+      [{ field: `items.${index}.productId`, message: 'Sản phẩm đã ngừng bán' }],
+    );
+  }
+
+  const unit = product.units.find((u) => u.unitName === item.unitName);
+  if (!unit) {
+    throw new AppError(
+      422,
+      `Sản phẩm "${product.product.name}" không có đơn vị "${item.unitName}"`,
+      'ORDER_PRODUCT_NOT_FOUND',
+      [
+        {
+          field: `items.${index}.unitName`,
+          message: 'Đơn vị tính không tồn tại',
+        },
+      ],
+    );
+  }
+
+  return {
+    _id: new Types.ObjectId(),
+    productId: item.productId,
+    productNameSnapshot: product.product.name,
+    ...(product.product.barcode !== undefined
+      ? { barcodeSnapshot: product.product.barcode }
+      : {}),
+    unitName: unit.unitName,
+    unitPriceSnapshot: unit.sellPrice,
+  };
+}
+
+// ---------- Tính tiền ----------
+
+function buildLine(
+  snapshot: ItemSnapshot,
+  quantity: number,
+  lineDiscount: number,
+  index: number,
+): IOrderItem {
+  const grossAmount = calcGrossAmount(snapshot.unitPriceSnapshot, quantity);
+  if (lineDiscount > grossAmount) {
+    throw validationError([
+      {
+        field: `items.${index}.lineDiscount`,
+        message: `Giảm giá dòng không được vượt thành tiền (${grossAmount})`,
+      },
+    ]);
+  }
+
+  const lineTotal = grossAmount - lineDiscount;
+  return {
+    _id: snapshot._id,
+    productId: snapshot.productId,
+    productNameSnapshot: snapshot.productNameSnapshot,
+    ...(snapshot.barcodeSnapshot !== undefined
+      ? { barcodeSnapshot: snapshot.barcodeSnapshot }
+      : {}),
+    unitName: snapshot.unitName,
+    unitPriceSnapshot: snapshot.unitPriceSnapshot,
+    quantity,
+    lineDiscount,
+    lineTotal,
+    allocatedOrderDiscount: 0,
+    finalLineTotal: lineTotal,
+    returnedQuantity: 0,
+    refundedAmount: 0,
+  };
+}
+
+// Tính lại tổng và phân bổ orderDiscount vào từng dòng mỗi lần lưu nháp,
+// để FE luôn thấy số tiền thực trả từng dòng; confirm sẽ tính lại một lần nữa trước khi chốt
+function applyTotals(items: IOrderItem[], orderDiscount: number): OrderTotals {
+  const subtotal = items.reduce((sum, item) => sum + item.lineTotal, 0);
+  if (orderDiscount > subtotal) {
+    throw validationError([
+      {
+        field: 'orderDiscount',
+        message: `Giảm giá hóa đơn không được vượt tổng tiền hàng (${subtotal})`,
+      },
+    ]);
+  }
+
+  const allocations = allocateOrderDiscount(
+    items.map((item) => item.lineTotal),
+    orderDiscount,
+  );
+  const allocatedItems = items.map((item, index) => {
+    const allocatedOrderDiscount = allocations[index] ?? 0;
+    return {
+      ...item,
+      allocatedOrderDiscount,
+      finalLineTotal: item.lineTotal - allocatedOrderDiscount,
+    };
+  });
+
+  return {
+    items: allocatedItems,
+    subtotal,
+    totalAmount: subtotal - orderDiscount,
+  };
+}
+
+// ---------- Khách hàng ----------
+
+async function resolveCustomer(customerId: string): Promise<ResolvedCustomer> {
+  const customer = await customerRepository.findById(customerId);
+  if (!customer) {
+    throw new AppError(404, 'Không tìm thấy khách hàng', 'CUSTOMER_NOT_FOUND');
+  }
+  if (customer.status === 'blocked') {
+    throw new AppError(
+      422,
+      'Khách hàng đang bị khóa, không thể chọn cho hóa đơn mới',
+      'CUSTOMER_BLOCKED',
+    );
+  }
+  return { customerId: customer._id, customerNameSnapshot: customer.name };
+}
+
+// ---------- Nghiệp vụ ----------
+
+async function createDraft(
+  input: CreateOrderInput,
+  user: RequestUser,
+  context: ServiceCallContext,
+): Promise<OrderDocument> {
+  const customer =
+    input.customerId !== undefined && input.customerId !== null
+      ? await resolveCustomer(input.customerId)
+      : null;
+
+  const products = await fetchProducts(
+    input.items.map((item) => item.productId),
+    context,
+  );
+  const lines = input.items.map((item, index) =>
+    buildLine(
+      createSnapshot(item, products.get(item.productId) ?? null, index),
+      item.quantity,
+      item.lineDiscount,
+      index,
+    ),
+  );
+  const totals = applyTotals(lines, input.orderDiscount);
+
+  return orderRepository.create({
+    status: 'draft',
+    returnStatus: 'none',
+    saleMode: input.saleMode,
+    employeeId: user.userId,
+    employeeNameSnapshot: user.fullName ?? EMPLOYEE_NAME_FALLBACK,
+    customerId: customer?.customerId ?? null,
+    ...(customer
+      ? { customerNameSnapshot: customer.customerNameSnapshot }
+      : {}),
+    ...(input.note !== undefined ? { note: input.note } : {}),
+    items: totals.items,
+    subtotal: totals.subtotal,
+    orderDiscount: input.orderDiscount,
+    totalAmount: totals.totalAmount,
+  });
+}
+
+async function listMyDrafts(userId: string): Promise<OrderDocument[]> {
+  return orderRepository.findDraftsByEmployeeId(userId);
+}
+
+async function resolveDraftItems(
+  order: OrderDocument,
+  inputItems: NonNullable<UpdateOrderInput['items']>,
+  context: ServiceCallContext,
+): Promise<IOrderItem[]> {
+  const existingById = new Map(
+    order.items.map((item) => [item._id.toString(), item]),
+  );
+
+  // Chỉ gọi product-service cho dòng MỚI — dòng cũ giữ nguyên snapshot giá
+  const products = await fetchProducts(
+    inputItems
+      .filter((item) => item._id === undefined)
+      .map((item) => item.productId),
+    context,
+  );
+
+  return inputItems.map((item, index) => {
+    if (item._id === undefined) {
+      return buildLine(
+        createSnapshot(item, products.get(item.productId) ?? null, index),
+        item.quantity,
+        item.lineDiscount ?? 0,
+        index,
+      );
+    }
+
+    const existing = existingById.get(item._id);
+    if (!existing) {
+      throw validationError([
+        {
+          field: `items.${index}._id`,
+          message: 'Dòng không thuộc hóa đơn này',
+        },
+      ]);
+    }
+    if (
+      existing.productId !== item.productId ||
+      existing.unitName !== item.unitName
+    ) {
+      throw validationError([
+        {
+          field: `items.${index}`,
+          message:
+            'Không được đổi sản phẩm/đơn vị của dòng đã có — hãy xóa dòng đó và thêm dòng mới',
+        },
+      ]);
+    }
+    return buildLine(
+      existing,
+      item.quantity,
+      item.lineDiscount ?? existing.lineDiscount,
+      index,
+    );
+  });
+}
+
+async function updateDraft(
+  order: OrderDocument,
+  input: UpdateOrderInput,
+  context: ServiceCallContext,
+): Promise<OrderDocument> {
+  const items =
+    input.items !== undefined
+      ? await resolveDraftItems(order, input.items, context)
+      : order.items.map((item, index) =>
+          buildLine(item, item.quantity, item.lineDiscount, index),
+        );
+
+  const orderDiscount = input.orderDiscount ?? order.orderDiscount;
+  const totals = applyTotals(items, orderDiscount);
+
+  if (input.customerId === null) {
+    order.set({ customerId: null, customerNameSnapshot: undefined });
+  } else if (input.customerId !== undefined) {
+    const customer = await resolveCustomer(input.customerId);
+    order.set(customer);
+  }
+  if (input.saleMode !== undefined) {
+    order.saleMode = input.saleMode;
+  }
+  if (input.note !== undefined) {
+    order.note = input.note;
+  }
+  order.set({
+    items: totals.items,
+    subtotal: totals.subtotal,
+    orderDiscount,
+    totalAmount: totals.totalAmount,
+  });
+
+  // optimisticConcurrency: nếu đơn vừa bị request khác đổi (VD đang confirm → __v tăng) thì save() báo VersionError
+  try {
+    await order.save();
+  } catch (error) {
+    if (error instanceof mongoose.Error.VersionError) {
+      throw new AppError(
+        409,
+        'Hóa đơn vừa bị thay đổi ở nơi khác, vui lòng tải lại',
+        'ORDER_STATE_CONFLICT',
+      );
+    }
+    throw error;
+  }
+  return order;
+}
+
+async function deleteDraft(order: OrderDocument): Promise<void> {
+  const deleted = await orderRepository.deleteDraftById(order._id);
+  if (!deleted) {
+    throw new AppError(
+      422,
+      'Chỉ xóa được hóa đơn đang ở trạng thái nháp',
+      'ORDER_NOT_EDITABLE',
+    );
+  }
+}
+
+// ---------- Xác nhận thanh toán (order-service.md mục 4.3) ----------
+
+type PaymentFields = Pick<
+  IOrder,
+  'paymentMethod' | 'fundType' | 'amountReceived' | 'changeAmount'
+>;
+
+function toStockItems(items: readonly IOrderItem[]): StockAdjustItem[] {
+  return items.map(({ productId, unitName, quantity }) => ({
+    productId,
+    unitName,
+    quantity,
+  }));
+}
+
+function buildPayment(
+  input: ConfirmOrderInput,
+  totalAmount: number,
+): PaymentFields {
+  const fundType = FUND_TYPE_BY_PAYMENT_METHOD[input.paymentMethod];
+  if (input.paymentMethod !== 'cash') {
+    return { paymentMethod: input.paymentMethod, fundType };
+  }
+
+  // superRefine của confirmOrderSchema đã bắt buộc amountReceived khi trả tiền mặt
+  const amountReceived = input.amountReceived ?? 0;
+  if (amountReceived < totalAmount) {
+    throw new AppError(
+      422,
+      `Tiền khách đưa (${amountReceived}) nhỏ hơn tổng tiền (${totalAmount})`,
+      'ORDER_PAYMENT_INSUFFICIENT',
+    );
+  }
+  return {
+    paymentMethod: input.paymentMethod,
+    fundType,
+    amountReceived,
+    changeAmount: amountReceived - totalAmount,
+  };
+}
+
+function confirmInProgressError(): AppError {
+  return new AppError(
+    409,
+    'Hóa đơn đang được xác nhận thanh toán, vui lòng đợi',
+    'ORDER_CONFIRM_IN_PROGRESS',
+  );
+}
+
+function notDraftError(): AppError {
+  return new AppError(
+    422,
+    'Chỉ xác nhận thanh toán được hóa đơn đang ở trạng thái nháp',
+    'ORDER_NOT_DRAFT',
+  );
+}
+
+// Chiếm quyền draft → confirming bằng 1 update nguyên tử: bấm đúp / 2 tab gọi cùng lúc thì chỉ 1 request thắng.
+// Điều kiện có cả __v: nếu nháp vừa bị sửa sau khi mình đọc, không xác nhận một bản đã cũ
+async function claimForConfirm(order: OrderDocument): Promise<OrderDocument> {
+  const claimed = await orderRepository.findOneAndUpdateVersioned(
+    { _id: order._id, status: 'draft', __v: order.__v },
+    { $set: { status: 'confirming' } },
+  );
+  if (claimed) {
+    return claimed;
+  }
+
+  const current = await orderRepository.findById(order._id);
+  if (!current) {
+    throw new AppError(404, 'Không tìm thấy hóa đơn', 'ORDER_NOT_FOUND');
+  }
+  if (current.status === 'confirming') {
+    throw confirmInProgressError();
+  }
+  if (current.status === 'draft') {
+    throw new AppError(
+      409,
+      'Hóa đơn vừa được sửa ở nơi khác, vui lòng tải lại rồi thanh toán',
+      'ORDER_STATE_CONFLICT',
+    );
+  }
+  throw notDraftError();
+}
+
+// Trả quyền lại cho nháp khi biết chắc kho KHÔNG bị trừ (hoặc đã hoàn kho xong)
+async function revertToDraft(orderId: Types.ObjectId): Promise<void> {
+  try {
+    await orderRepository.findOneAndUpdateVersioned(
+      { _id: orderId, status: 'confirming' },
+      { $set: { status: 'draft' } },
+    );
+  } catch (error) {
+    logger.error(
+      { err: error, orderId: orderId.toString() },
+      'Không trả được hóa đơn về nháp — đơn kẹt ở confirming, cần Admin xử lý',
+    );
+  }
+}
+
+// Hoàn lại kho vừa trừ khi bước sau lỗi. false = hoàn kho cũng lỗi → đơn phải giữ confirming để Admin đối soát
+async function compensateStockDeduction(
+  orderId: Types.ObjectId,
+  items: readonly IOrderItem[],
+  context: ServiceCallContext,
+): Promise<boolean> {
+  try {
+    await productServiceClient.bulkAdjustStock(
+      'sale_return',
+      toStockItems(items),
+      context,
+    );
+    return true;
+  } catch (error) {
+    logger.error(
+      { err: error, orderId: orderId.toString() },
+      'Hoàn kho sau khi xác nhận lỗi THẤT BẠI — cần Admin đối soát tồn kho',
+    );
+    return false;
+  }
+}
+
+// product-service đã phản hồi lỗi → kho chắc chắn không đổi (product-service tự hoàn tác trong lô).
+// Ưu tiên `code`; thiếu `code` (product-service bản cũ) thì dự phòng theo HTTP status
+function stockDeductionError(
+  error: ProductServiceResponseError,
+  items: readonly IOrderItem[],
+): AppError {
+  const isInsufficient =
+    error.code === 'PRODUCT_INSUFFICIENT_STOCK' ||
+    (error.code === undefined && error.status === 422);
+  if (isInsufficient) {
+    // product-service dừng ở sản phẩm thiếu ĐẦU TIÊN nên danh sách thường chỉ có 1 sản phẩm
+    const shortProductIds = new Set(
+      error.details
+        .map((detail) => detail.field)
+        .filter((field): field is string => field !== undefined),
+    );
+    const errors: ApiError[] = items.flatMap((item, index) =>
+      shortProductIds.has(item.productId)
+        ? [
+            {
+              field: `items.${index}`,
+              message: `"${item.productNameSnapshot}" không đủ tồn kho`,
+            },
+          ]
+        : [],
+    );
+    return new AppError(
+      422,
+      'Không đủ tồn kho để thanh toán',
+      'ORDER_INSUFFICIENT_STOCK',
+      errors,
+    );
+  }
+
+  const isNotFound =
+    error.code === 'PRODUCT_NOT_FOUND' ||
+    error.code === 'PRODUCT_UNIT_NOT_FOUND' ||
+    (error.code === undefined && error.status === 404);
+  if (isNotFound) {
+    return new AppError(
+      422,
+      'Có sản phẩm hoặc đơn vị tính không còn tồn tại, vui lòng kiểm tra lại giỏ hàng',
+      'ORDER_PRODUCT_NOT_FOUND',
+    );
+  }
+
+  return new AppError(
+    502,
+    'product-service trả lỗi khi trừ kho',
+    'PRODUCT_SERVICE_ERROR',
+  );
+}
+
+async function recordCustomerPurchase(order: OrderDocument): Promise<void> {
+  if (!order.customerId || order.confirmedAt === undefined) {
+    return;
+  }
+  try {
+    await customerRepository.recordPurchase(
+      order.customerId,
+      order.totalAmount,
+      order.confirmedAt,
+    );
+  } catch (error) {
+    // Best-effort (order-service.md mục 2.2): lệch số liệu khách hàng không được làm hỏng hóa đơn đã thanh toán
+    logger.warn(
+      { err: error, orderId: order._id.toString() },
+      'Không cập nhật được số liệu tổng hợp của khách hàng',
+    );
+  }
+}
+
+async function confirmOrder(
+  order: OrderDocument,
+  input: ConfirmOrderInput,
+  context: ServiceCallContext,
+): Promise<OrderDocument> {
+  // 1. Validate trước mọi side effect
+  if (order.status === 'confirming') {
+    throw confirmInProgressError();
+  }
+  if (order.status !== 'draft') {
+    throw notDraftError();
+  }
+  if (order.items.length === 0) {
+    throw new AppError(422, 'Hóa đơn chưa có sản phẩm nào', 'ORDER_EMPTY');
+  }
+  const totals = applyTotals(
+    order.items.map((item, index) =>
+      buildLine(item, item.quantity, item.lineDiscount, index),
+    ),
+    order.orderDiscount,
+  );
+  const payment = buildPayment(input, totals.totalAmount);
+
+  // 2. Chiếm quyền draft → confirming
+  const claimed = await claimForConfirm(order);
+
+  // 3. Trừ kho — KHÔNG retry
+  try {
+    await productServiceClient.bulkAdjustStock(
+      'sale',
+      toStockItems(totals.items),
+      context,
+    );
+  } catch (error) {
+    if (error instanceof ProductServiceResponseError) {
+      await revertToDraft(claimed._id);
+      throw stockDeductionError(error, totals.items);
+    }
+    // Không có phản hồi (hoặc lỗi không lường trước) → KHÔNG biết kho đã bị trừ chưa: giữ confirming, không tự hoàn tác
+    logger.error(
+      { err: error, orderId: claimed._id.toString() },
+      'Không rõ kết quả trừ kho — hóa đơn giữ ở confirming, cần Admin kiểm tra tồn kho',
+    );
+    throw new AppError(
+      503,
+      'Không xác nhận được kết quả trừ kho. Hóa đơn đang chờ kiểm tra — vui lòng báo Admin, KHÔNG thanh toán lại',
+      'PRODUCT_SERVICE_UNAVAILABLE',
+    );
+  }
+
+  // 4. [TODO — cashbook-service] Ghi Thu totalAmount vào quỹ payment.fundType, nguồn "Bán hàng (POS)" (order-service.md 4.3 bước 5).
+  //    Khi tích hợp: ghi sổ quỹ lỗi → compensateStockDeduction() rồi revertToDraft(), giống nhánh lỗi ở bước 5
+
+  // 5. Chốt hóa đơn: cấp mã + completed
+  let completed: OrderDocument | null = null;
+  try {
+    const orderCode = await generateCode('order');
+    completed = await orderRepository.findOneAndUpdateVersioned(
+      { _id: claimed._id, status: 'confirming' },
+      {
+        $set: {
+          status: 'completed',
+          orderCode,
+          confirmedAt: new Date(),
+          items: totals.items,
+          subtotal: totals.subtotal,
+          totalAmount: totals.totalAmount,
+          ...payment,
+        },
+      },
+    );
+  } catch (error) {
+    logger.error(
+      { err: error, orderId: claimed._id.toString() },
+      'Không chốt được hóa đơn sau khi đã trừ kho',
+    );
+    // Lệnh ghi có thể đã thành công dù driver báo lỗi (VD mất kết nối lúc chờ phản hồi) → đọc lại trước khi hoàn kho
+    const current = await orderRepository
+      .findById(claimed._id)
+      .catch(() => null);
+    if (current?.status === 'completed') {
+      completed = current;
+    }
+  }
+
+  if (!completed) {
+    const compensated = await compensateStockDeduction(
+      claimed._id,
+      totals.items,
+      context,
+    );
+    if (compensated) {
+      await revertToDraft(claimed._id);
+    }
+    throw new AppError(
+      500,
+      compensated
+        ? 'Không lưu được hóa đơn, đã hoàn lại tồn kho — vui lòng thử lại'
+        : 'Không lưu được hóa đơn và hoàn kho thất bại — vui lòng báo Admin, KHÔNG thanh toán lại',
+      'ORDER_CONFIRM_FAILED',
+    );
+  }
+
+  // 6. Số liệu khách hàng (best-effort)
+  await recordCustomerPurchase(completed);
+
+  return completed;
+}
+
+export const orderService = {
+  createDraft,
+  listMyDrafts,
+  updateDraft,
+  deleteDraft,
+  confirmOrder,
+};

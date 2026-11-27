@@ -9,6 +9,7 @@ import swaggerSpec from './config/swagger.config';
 import { AppError } from './errors/AppError';
 import { errorHandler } from './middlewares/errorHandler.middleware';
 import customerRoutes from './routes/customer.route';
+import orderRoutes from './routes/order.route';
 
 async function bootstrap(): Promise<void> {
   await connectDB();
@@ -28,6 +29,7 @@ async function bootstrap(): Promise<void> {
   });
 
   app.use('/customers', customerRoutes);
+  app.use('/orders', orderRoutes);
 
   app.use((_req, _res, next) => {
     next(new AppError(404, 'Không tìm thấy endpoint', 'ROUTE_NOT_FOUND'));
