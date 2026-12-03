@@ -18,14 +18,20 @@ import { customerRepository } from '../repositories/customer.repository';
 import {
   orderRepository,
   type OrderDocument,
+  type OrderSummary,
 } from '../repositories/order.repository';
-import type { ApiError } from '../types/apiResponse.types';
+import {
+  returnRecordRepository,
+  type ReturnRecordDocument,
+} from '../repositories/returnRecord.repository';
+import type { ApiError, Pagination } from '../types/apiResponse.types';
 import { allocateOrderDiscount, calcGrossAmount } from '../utils/money';
 import type { ServiceCallContext } from '../utils/requestContext';
 import { generateCode } from '../utils/sequence';
 import type {
   ConfirmOrderInput,
   CreateOrderInput,
+  ListOrdersQuery,
   NewOrderItemInput,
   UpdateOrderInput,
 } from '../validations/order.validation';
@@ -702,10 +708,96 @@ async function confirmOrder(
   return completed;
 }
 
+// ---------- Đọc dữ liệu (order-service.md mục 4.6) ----------
+
+export interface ReturnSummary {
+  _id: Types.ObjectId;
+  returnCode: string;
+  totalRefundAmount: number;
+  refundMethod: ReturnRecordDocument['refundMethod'];
+  reason: ReturnRecordDocument['reason'];
+  createdAt: Date;
+}
+
+export interface OrderDetail {
+  order: OrderDocument;
+  returns: ReturnSummary[];
+}
+
+async function listOrders(
+  query: ListOrdersQuery,
+  user: RequestUser,
+): Promise<{ items: OrderSummary[]; pagination: Pagination }> {
+  const {
+    page,
+    limit,
+    sort,
+    from,
+    to,
+    status,
+    returnStatus,
+    paymentMethod,
+    customerId,
+    search,
+  } = query;
+
+  // Thu ngân: ÉP chỉ thấy hóa đơn của mình, bỏ qua mọi employeeId trên query. Admin: lọc tùy chọn
+  const employeeId = user.role === 'cashier' ? user.userId : query.employeeId;
+
+  const { items, totalItems } = await orderRepository.list({
+    page,
+    limit,
+    sort,
+    ...(employeeId !== undefined ? { employeeId } : {}),
+    ...(from !== undefined ? { from } : {}),
+    ...(to !== undefined ? { to } : {}),
+    ...(status !== undefined ? { status } : {}),
+    ...(returnStatus !== undefined ? { returnStatus } : {}),
+    ...(paymentMethod !== undefined ? { paymentMethod } : {}),
+    ...(customerId !== undefined ? { customerId } : {}),
+    ...(search !== undefined ? { search } : {}),
+  });
+
+  return {
+    items,
+    pagination: {
+      page,
+      limit,
+      totalItems,
+      totalPages: Math.ceil(totalItems / limit),
+    },
+  };
+}
+
+// order đã qua requireOrderAccess → quyền xem đã được kiểm tra
+async function getOrderDetail(order: OrderDocument): Promise<OrderDetail> {
+  const returns = await returnRecordRepository.findByOrderId(order._id);
+  return {
+    order,
+    returns: returns.map((record) => ({
+      _id: record._id,
+      returnCode: record.returnCode,
+      totalRefundAmount: record.totalRefundAmount,
+      refundMethod: record.refundMethod,
+      reason: record.reason,
+      createdAt: record.createdAt,
+    })),
+  };
+}
+
+async function listOrderReturns(
+  order: OrderDocument,
+): Promise<ReturnRecordDocument[]> {
+  return returnRecordRepository.findByOrderId(order._id);
+}
+
 export const orderService = {
   createDraft,
   listMyDrafts,
   updateDraft,
   deleteDraft,
   confirmOrder,
+  listOrders,
+  getOrderDetail,
+  listOrderReturns,
 };
