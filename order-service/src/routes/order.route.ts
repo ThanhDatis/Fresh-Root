@@ -9,6 +9,7 @@ import { verifyToken } from '../middlewares/verifyToken.middleware';
 import {
   confirmOrderSchema,
   createOrderSchema,
+  listOrdersQuerySchema,
   updateOrderSchema,
 } from '../validations/order.validation';
 
@@ -305,6 +306,167 @@ router.post(
   validate(confirmOrderSchema),
   requireOrderAccess,
   orderController.confirmOrder,
+);
+
+/**
+ * @swagger
+ * /orders:
+ *   get:
+ *     tags: [Order]
+ *     summary: Danh sách / lịch sử hóa đơn — chỉ completed và cancelled, KHÔNG BAO GIỜ có nháp
+ *     description: |
+ *       - Thu ngân: luôn chỉ thấy hóa đơn do mình lập (employeeId trên query bị bỏ qua).
+ *       - Admin: xem toàn bộ, lọc theo employeeId tùy chọn.
+ *       - Mỗi phần tử KHÔNG có items — xem chi tiết các dòng qua GET /orders/{id}.
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: page
+ *         schema: { type: integer, minimum: 1, default: 1 }
+ *       - in: query
+ *         name: limit
+ *         schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+ *       - in: query
+ *         name: from
+ *         schema: { type: string, format: date-time, example: '2026-12-01T00:00:00+07:00' }
+ *         description: Lọc theo confirmedAt, ISO 8601 có múi giờ
+ *       - in: query
+ *         name: to
+ *         schema: { type: string, format: date-time, example: '2026-12-01T23:59:59+07:00' }
+ *         description: Lọc theo confirmedAt, ISO 8601 có múi giờ
+ *       - in: query
+ *         name: status
+ *         schema: { type: string, enum: [completed, cancelled] }
+ *       - in: query
+ *         name: returnStatus
+ *         schema: { type: string, enum: [none, partial, full] }
+ *       - in: query
+ *         name: paymentMethod
+ *         schema: { type: string, enum: [cash, bank_transfer] }
+ *       - in: query
+ *         name: customerId
+ *         schema: { type: string }
+ *       - in: query
+ *         name: employeeId
+ *         schema: { type: string }
+ *         description: Chỉ có tác dụng với Admin
+ *       - in: query
+ *         name: search
+ *         schema: { type: string }
+ *         description: Tìm theo mã hóa đơn (chứa từ khóa, không phân biệt hoa thường)
+ *       - in: query
+ *         name: sort
+ *         schema:
+ *           type: string
+ *           default: '-confirmedAt'
+ *           enum: ['-confirmedAt', confirmedAt, '-totalAmount', totalAmount]
+ *     responses:
+ *       200:
+ *         description: Lấy danh sách thành công
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/OrderListResponse'
+ *       400:
+ *         description: Query không hợp lệ (VALIDATION_FAILED)
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/ApiErrorResponse'
+ */
+router.get(
+  '/',
+  validate(listOrdersQuerySchema, 'query'),
+  orderController.listOrders,
+);
+
+/**
+ * @swagger
+ * /orders/{id}:
+ *   get:
+ *     tags: [Order]
+ *     summary: Chi tiết hóa đơn kèm tóm tắt các phiếu trả hàng
+ *     description: Nháp chỉ chủ đơn xem được (kể cả Admin cũng không). Hóa đơn đã hoàn tất — Admin xem mọi đơn, Thu ngân chỉ đơn của mình.
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200:
+ *         description: Lấy chi tiết thành công
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 success: { type: boolean, example: true }
+ *                 message: { type: string }
+ *                 data:
+ *                   type: object
+ *                   properties:
+ *                     order: { $ref: '#/components/schemas/Order' }
+ *                     returns:
+ *                       type: array
+ *                       items: { $ref: '#/components/schemas/ReturnSummary' }
+ *       404:
+ *         description: Không tìm thấy hoặc không có quyền xem (ORDER_NOT_FOUND)
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/ApiErrorResponse'
+ */
+router.get(
+  '/:id',
+  validateObjectId('id'),
+  requireOrderAccess,
+  orderController.getOrderDetail,
+);
+
+/**
+ * @swagger
+ * /orders/{id}/returns:
+ *   get:
+ *     tags: [Return]
+ *     summary: Lịch sử các phiếu trả hàng của 1 hóa đơn (mới nhất trước)
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200:
+ *         description: Lấy lịch sử thành công
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 success: { type: boolean, example: true }
+ *                 message: { type: string }
+ *                 data:
+ *                   type: object
+ *                   properties:
+ *                     returns:
+ *                       type: array
+ *                       items: { $ref: '#/components/schemas/ReturnRecord' }
+ *       404:
+ *         description: Không tìm thấy hoặc không có quyền xem (ORDER_NOT_FOUND)
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/ApiErrorResponse'
+ */
+router.get(
+  '/:id/returns',
+  validateObjectId('id'),
+  requireOrderAccess,
+  orderController.listOrderReturns,
 );
 
 export default router;

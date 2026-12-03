@@ -1,11 +1,12 @@
 import type { Request, Response } from 'express';
 
 import { orderService } from '../services/order.service';
-import { sendSuccess } from '../utils/apiResponse';
+import { sendPaginated, sendSuccess } from '../utils/apiResponse';
 import { getServiceCallContext } from '../utils/requestContext';
 import type {
   ConfirmOrderInput,
   CreateOrderInput,
+  ListOrdersQuery,
   UpdateOrderInput,
 } from '../validations/order.validation';
 
@@ -46,10 +47,31 @@ async function confirmOrder(req: Request, res: Response): Promise<void> {
   sendSuccess(res, 200, 'Thanh toán thành công', { order });
 }
 
+async function listOrders(req: Request, res: Response): Promise<void> {
+  const { items, pagination } = await orderService.listOrders(
+    req.query as unknown as ListOrdersQuery,
+    req.user!,
+  );
+  sendPaginated(res, 'Lấy danh sách hóa đơn thành công', items, pagination);
+}
+
+async function getOrderDetail(req: Request, res: Response): Promise<void> {
+  const result = await orderService.getOrderDetail(req.order!);
+  sendSuccess(res, 200, 'Lấy chi tiết hóa đơn thành công', result);
+}
+
+async function listOrderReturns(req: Request, res: Response): Promise<void> {
+  const returns = await orderService.listOrderReturns(req.order!);
+  sendSuccess(res, 200, 'Lấy lịch sử trả hàng thành công', { returns });
+}
+
 export const orderController = {
   createDraft,
   listMyDrafts,
   updateDraft,
   deleteDraft,
   confirmOrder,
+  listOrders,
+  getOrderDetail,
+  listOrderReturns,
 };
