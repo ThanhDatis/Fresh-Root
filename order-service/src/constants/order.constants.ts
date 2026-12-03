@@ -7,6 +7,22 @@ export const ORDER_STATUSES = [
 ] as const;
 export type OrderStatus = (typeof ORDER_STATUSES)[number];
 
+// Trạng thái xuất hiện trong lịch sử/danh sách hóa đơn — KHÔNG BAO GIỜ có draft, confirming
+export const ORDER_HISTORY_STATUSES = [
+  'completed',
+  'cancelled',
+] as const satisfies readonly OrderStatus[];
+export type OrderHistoryStatus = (typeof ORDER_HISTORY_STATUSES)[number];
+
+// Dấu "-" phía trước = giảm dần
+export const ORDER_SORTS = [
+  '-confirmedAt',
+  'confirmedAt',
+  '-totalAmount',
+  'totalAmount',
+] as const;
+export type OrderSort = (typeof ORDER_SORTS)[number];
+
 export const RETURN_STATUSES = ['none', 'partial', 'full'] as const;
 export type ReturnStatus = (typeof RETURN_STATUSES)[number];
 

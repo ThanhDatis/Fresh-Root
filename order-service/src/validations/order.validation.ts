@@ -1,15 +1,20 @@
 import { z } from 'zod';
 
 import {
+  ORDER_HISTORY_STATUSES,
   ORDER_MAX_ITEMS,
+  ORDER_SORTS,
   PAYMENT_METHODS,
+  RETURN_STATUSES,
   SALE_MODES,
 } from '../constants/order.constants';
 import { hasValidQuantityPrecision } from '../utils/money';
-
-const objectIdRegex = /^[0-9a-fA-F]{24}$/;
-const objectIdSchema = (field: string) =>
-  z.string().regex(objectIdRegex, `${field} không hợp lệ`);
+import {
+  dateTimeQuerySchema,
+  isValidDateRange,
+  objectIdSchema,
+  paginationQueryShape,
+} from './common.validation';
 
 // Body JSON: dùng z.number() (không coerce) để chuỗi "2" không lọt qua thành số
 const quantitySchema = z
@@ -129,3 +134,23 @@ export const confirmOrderSchema = z
     }
   });
 export type ConfirmOrderInput = z.infer<typeof confirmOrderSchema>;
+
+// List orders query schema — luôn chỉ gồm completed/cancelled; employeeId chỉ có tác dụng với Admin
+export const listOrdersQuerySchema = z
+  .object({
+    ...paginationQueryShape,
+    from: dateTimeQuerySchema.optional(),
+    to: dateTimeQuerySchema.optional(),
+    status: z.enum(ORDER_HISTORY_STATUSES).optional(),
+    returnStatus: z.enum(RETURN_STATUSES).optional(),
+    paymentMethod: z.enum(PAYMENT_METHODS).optional(),
+    customerId: objectIdSchema('customerId').optional(),
+    employeeId: objectIdSchema('employeeId').optional(),
+    search: z.string().trim().min(1).optional(),
+    sort: z.enum(ORDER_SORTS).default('-confirmedAt'),
+  })
+  .refine((q) => isValidDateRange(q.from, q.to), {
+    message: 'from phải trước hoặc bằng to',
+    path: ['from'],
+  });
+export type ListOrdersQuery = z.infer<typeof listOrdersQuerySchema>;

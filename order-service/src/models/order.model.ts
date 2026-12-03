@@ -116,8 +116,9 @@ orderSchema.index(
   { orderCode: 1 },
   { unique: true, partialFilterExpression: { orderCode: { $type: 'string' } } },
 );
-orderSchema.index({ employeeId: 1, status: 1 });
+// employeeId + status: danh sách nháp của tôi; thêm confirmedAt: lịch sử hóa đơn của Thu ngân đã sắp xếp sẵn
+orderSchema.index({ employeeId: 1, status: 1, confirmedAt: -1 });
 orderSchema.index({ status: 1, confirmedAt: -1 });
-orderSchema.index({ customerId: 1 });
+orderSchema.index({ customerId: 1, confirmedAt: -1 });
 
 export const OrderModel = model<IOrder>('Order', orderSchema);
