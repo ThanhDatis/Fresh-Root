@@ -8,12 +8,16 @@ import {
   customerRepository,
   type CustomerDocument,
 } from '../repositories/customer.repository';
-import { orderRepository } from '../repositories/order.repository';
+import {
+  orderRepository,
+  type OrderSummary,
+} from '../repositories/order.repository';
 import type { Pagination } from '../types/apiResponse.types';
 import { generateCode } from '../utils/sequence';
 import type {
   BulkUpdateCustomerGroupInput,
   CreateCustomerInput,
+  ListCustomerOrdersQuery,
   ListCustomersQuery,
   SearchCustomersQuery,
   UpdateCustomerInput,
@@ -259,6 +263,34 @@ async function bulkUpdateGroup(
   );
 }
 
+// Lịch sử mua hàng (Admin): completed + cancelled, không có nháp, mới nhất trước
+async function listCustomerOrders(
+  id: string,
+  query: ListCustomerOrdersQuery,
+): Promise<{ items: OrderSummary[]; pagination: Pagination }> {
+  await findCustomerOrThrow(id);
+
+  const { page, limit, from, to } = query;
+  const { items, totalItems } = await orderRepository.list({
+    page,
+    limit,
+    sort: '-confirmedAt',
+    customerId: id,
+    ...(from !== undefined ? { from } : {}),
+    ...(to !== undefined ? { to } : {}),
+  });
+
+  return {
+    items,
+    pagination: {
+      page,
+      limit,
+      totalItems,
+      totalPages: Math.ceil(totalItems / limit),
+    },
+  };
+}
+
 export const customerService = {
   createCustomer,
   listCustomers,
@@ -268,4 +300,5 @@ export const customerService = {
   updateCustomerStatus,
   deleteCustomer,
   bulkUpdateGroup,
+  listCustomerOrders,
 };

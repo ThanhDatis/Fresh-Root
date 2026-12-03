@@ -6,8 +6,12 @@ import {
   CUSTOMER_STATUSES,
 } from '../constants/order.constants';
 import { isValidPhone, normalizePhone } from '../utils/phone';
-
-const objectIdRegex = /^[0-9a-fA-F]{24}$/;
+import {
+  dateTimeQuerySchema,
+  isValidDateRange,
+  objectIdSchema,
+  paginationQueryShape,
+} from './common.validation';
 
 // Chuẩn hóa trước rồi mới kiểm tra định dạng → DB luôn lưu một dạng duy nhất (0xxxxxxxxx)
 const phoneSchema = z
@@ -21,11 +25,6 @@ const phoneSchema = z
 // Chuỗi rỗng "" ở các field tùy chọn: khi tạo → bỏ qua, khi sửa → xóa giá trị cũ
 const emailSchema = z.union([z.literal(''), z.email('Email không hợp lệ')]);
 const optionalTextSchema = z.string().trim().max(500);
-
-// Thời điểm lọc phải có múi giờ (VD 2026-11-01T00:00:00+07:00) để không lệch ngày giữa FE và server
-const dateTimeQuerySchema = z.iso
-  .datetime({ offset: true, error: 'Thời gian phải theo ISO 8601 có múi giờ' })
-  .transform((value) => new Date(value));
 
 // Create customer schema
 export const createCustomerSchema = z.object({
@@ -69,7 +68,7 @@ export type UpdateCustomerStatusInput = z.infer<
 // Bulk update customer group schema
 export const bulkUpdateCustomerGroupSchema = z.object({
   customerIds: z
-    .array(z.string().regex(objectIdRegex, 'customerId không hợp lệ'))
+    .array(objectIdSchema('customerId'))
     .min(1, 'customerIds không được để trống')
     .max(500, 'Tối đa 500 khách hàng mỗi lần')
     .transform((ids) => [...new Set(ids)]),
@@ -82,8 +81,7 @@ export type BulkUpdateCustomerGroupInput = z.infer<
 // List customers query schema
 export const listCustomersQuerySchema = z
   .object({
-    page: z.coerce.number().int().min(1).default(1),
-    limit: z.coerce.number().int().min(1).max(100).default(20),
+    ...paginationQueryShape,
     search: z.string().trim().min(1).optional(),
     customerGroup: z.enum(CUSTOMER_GROUPS).optional(),
     status: z.enum(CUSTOMER_STATUSES).optional(),
@@ -93,16 +91,10 @@ export const listCustomersQuerySchema = z
     maxSpent: z.coerce.number().nonnegative().optional(),
     sort: z.enum(CUSTOMER_SORTS).default('-createdAt'),
   })
-  .refine(
-    (q) =>
-      q.lastPurchaseFrom === undefined ||
-      q.lastPurchaseTo === undefined ||
-      q.lastPurchaseFrom <= q.lastPurchaseTo,
-    {
-      message: 'lastPurchaseFrom phải trước hoặc bằng lastPurchaseTo',
-      path: ['lastPurchaseFrom'],
-    },
-  )
+  .refine((q) => isValidDateRange(q.lastPurchaseFrom, q.lastPurchaseTo), {
+    message: 'lastPurchaseFrom phải trước hoặc bằng lastPurchaseTo',
+    path: ['lastPurchaseFrom'],
+  })
   .refine(
     (q) =>
       q.minSpent === undefined ||
@@ -118,3 +110,18 @@ export const searchCustomersQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(20).default(10),
 });
 export type SearchCustomersQuery = z.infer<typeof searchCustomersQuerySchema>;
+
+// Customer orders query schema (lịch sử mua hàng ở Customer Detail — Admin)
+export const listCustomerOrdersQuerySchema = z
+  .object({
+    ...paginationQueryShape,
+    from: dateTimeQuerySchema.optional(),
+    to: dateTimeQuerySchema.optional(),
+  })
+  .refine((q) => isValidDateRange(q.from, q.to), {
+    message: 'from phải trước hoặc bằng to',
+    path: ['from'],
+  });
+export type ListCustomerOrdersQuery = z.infer<
+  typeof listCustomerOrdersQuerySchema
+>;

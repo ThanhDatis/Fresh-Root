@@ -5,6 +5,7 @@ import { sendPaginated, sendSuccess } from '../utils/apiResponse';
 import type {
   BulkUpdateCustomerGroupInput,
   CreateCustomerInput,
+  ListCustomerOrdersQuery,
   ListCustomersQuery,
   SearchCustomersQuery,
   UpdateCustomerInput,
@@ -75,6 +76,14 @@ async function bulkUpdateGroup(req: Request, res: Response): Promise<void> {
   sendSuccess(res, 200, 'Đổi nhóm khách hàng hàng loạt thành công', result);
 }
 
+async function listCustomerOrders(req: Request, res: Response): Promise<void> {
+  const { items, pagination } = await customerService.listCustomerOrders(
+    req.params.id as string,
+    req.query as unknown as ListCustomerOrdersQuery,
+  );
+  sendPaginated(res, 'Lấy lịch sử mua hàng thành công', items, pagination);
+}
+
 export const customerController = {
   createCustomer,
   listCustomers,
@@ -84,4 +93,5 @@ export const customerController = {
   updateCustomerStatus,
   deleteCustomer,
   bulkUpdateGroup,
+  listCustomerOrders,
 };

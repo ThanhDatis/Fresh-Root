@@ -8,6 +8,7 @@ import { verifyToken } from '../middlewares/verifyToken.middleware';
 import {
   bulkUpdateCustomerGroupSchema,
   createCustomerSchema,
+  listCustomerOrdersQuerySchema,
   listCustomersQuerySchema,
   searchCustomersQuerySchema,
   updateCustomerSchema,
@@ -168,6 +169,62 @@ router.get(
  *               $ref: '#/components/schemas/ApiErrorResponse'
  */
 router.get('/:id', validateObjectId('id'), customerController.getCustomerById);
+
+/**
+ * @swagger
+ * /customers/{id}/orders:
+ *   get:
+ *     tags: [Customer]
+ *     summary: Lịch sử mua hàng của khách (Admin) — completed + cancelled, mới nhất trước
+ *     description: Mỗi phần tử là bản tóm tắt hóa đơn, KHÔNG có items.
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *       - in: query
+ *         name: page
+ *         schema: { type: integer, minimum: 1, default: 1 }
+ *       - in: query
+ *         name: limit
+ *         schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+ *       - in: query
+ *         name: from
+ *         schema: { type: string, format: date-time }
+ *         description: Lọc theo confirmedAt, ISO 8601 có múi giờ
+ *       - in: query
+ *         name: to
+ *         schema: { type: string, format: date-time }
+ *         description: Lọc theo confirmedAt, ISO 8601 có múi giờ
+ *     responses:
+ *       200:
+ *         description: Lấy lịch sử thành công
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/OrderListResponse'
+ *       403:
+ *         description: Không phải Admin (AUTH_FORBIDDEN)
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/ApiErrorResponse'
+ *       404:
+ *         description: Không tìm thấy khách hàng (CUSTOMER_NOT_FOUND)
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/ApiErrorResponse'
+ */
+router.get(
+  '/:id/orders',
+  requireRole('admin'),
+  validateObjectId('id'),
+  validate(listCustomerOrdersQuerySchema, 'query'),
+  customerController.listCustomerOrders,
+);
 
 /**
  * @swagger

@@ -12,6 +12,7 @@ import type {
 } from '../constants/order.constants';
 import { CustomerModel, type ICustomer } from '../models/customer.model';
 import { normalizePhone } from '../utils/phone';
+import { escapeRegex } from '../utils/regex';
 
 export type CustomerDocument = HydratedDocument<ICustomer>;
 
@@ -19,10 +20,6 @@ export type CustomerSearchItem = Pick<
   ICustomer,
   '_id' | 'customerCode' | 'name' | 'phone' | 'customerGroup'
 >;
-
-function escapeRegex(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
 
 // Chuỗi chỉ gồm chữ số và ký tự phân cách SĐT → coi là tìm theo số điện thoại
 function looksLikePhone(text: string): boolean {
