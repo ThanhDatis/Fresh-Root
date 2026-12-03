@@ -215,6 +215,71 @@ const swaggerSpec = swaggerJSDoc({
             },
           },
         },
+        OrderListResponse: {
+          type: 'object',
+          properties: {
+            success: { type: 'boolean', example: true },
+            message: { type: 'string' },
+            data: {
+              type: 'array',
+              description: 'Bản tóm tắt — giống Order nhưng KHÔNG có items',
+              items: { $ref: '#/components/schemas/Order' },
+            },
+            pagination: { $ref: '#/components/schemas/Pagination' },
+          },
+        },
+
+        // ---------- Return ----------
+        ReturnSummary: {
+          type: 'object',
+          properties: {
+            _id: { type: 'string' },
+            returnCode: { type: 'string', example: 'TH0001' },
+            totalRefundAmount: { type: 'number' },
+            refundMethod: { type: 'string', enum: ['cash', 'debt_deduction'] },
+            reason: {
+              type: 'string',
+              enum: ['defective', 'changed_mind', 'wrong_delivery', 'other'],
+            },
+            createdAt: { type: 'string', format: 'date-time' },
+          },
+        },
+        ReturnRecord: {
+          type: 'object',
+          properties: {
+            _id: { type: 'string' },
+            returnCode: { type: 'string', example: 'TH0001' },
+            requestId: { type: 'string' },
+            orderId: { type: 'string' },
+            orderCodeSnapshot: { type: 'string', example: 'HD0001' },
+            items: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  orderItemId: { type: 'string' },
+                  productId: { type: 'string' },
+                  productNameSnapshot: { type: 'string' },
+                  unitName: { type: 'string' },
+                  unitPriceSnapshot: { type: 'number' },
+                  quantity: { type: 'number' },
+                  refundAmount: { type: 'number' },
+                },
+              },
+            },
+            totalRefundAmount: { type: 'number' },
+            reason: {
+              type: 'string',
+              enum: ['defective', 'changed_mind', 'wrong_delivery', 'other'],
+            },
+            reasonNote: { type: 'string' },
+            refundMethod: { type: 'string', enum: ['cash', 'debt_deduction'] },
+            refundFundType: { type: 'string', enum: ['cash', 'bank'] },
+            employeeId: { type: 'string' },
+            employeeNameSnapshot: { type: 'string' },
+            createdAt: { type: 'string', format: 'date-time' },
+          },
+        },
 
         // ---------- Customer ----------
         Customer: {

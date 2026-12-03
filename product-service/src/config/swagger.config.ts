@@ -30,6 +30,11 @@ const swaggerSpec = swaggerJSDoc({
           properties: {
             success: { type: 'boolean', example: false },
             message: { type: 'string' },
+            code: {
+              type: 'string',
+              example: 'PRODUCT_INSUFFICIENT_STOCK',
+              description: 'Mã lỗi nghiệp vụ — client/service khác rẽ nhánh theo field này',
+            },
             errors: {
               type: 'array',
               items: {

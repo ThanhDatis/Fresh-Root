@@ -18,6 +18,7 @@ export function errorHandler(
     const body: ApiErrorResponse = {
       success: false,
       message: err.message,
+      code: err.code,
       ...(err.errors !== undefined ? { errors: err.errors } : {}),
       ...(requestId !== undefined ? { requestId } : {}),
     };
@@ -37,6 +38,7 @@ export function errorHandler(
   const body: ApiErrorResponse = {
     success: false,
     message,
+    code: 'INTERNAL_SERVER_ERROR',
     ...(requestId !== undefined ? { requestId } : {}),
   };
   res.status(500).json(body);
