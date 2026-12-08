@@ -196,6 +196,17 @@ async function recordPurchase(
   );
 }
 
+// Hủy hóa đơn: trừ lại đúng số đã cộng lúc confirm. lastPurchaseAt KHÔNG lùi lại (order-service.md mục 2.2)
+async function revertPurchase(
+  id: string | Types.ObjectId,
+  amount: number,
+): Promise<void> {
+  await CustomerModel.updateOne(
+    { _id: id },
+    { $inc: { totalSpent: -amount, orderCount: -1 } },
+  );
+}
+
 export const customerRepository = {
   create,
   findById,
@@ -207,4 +218,5 @@ export const customerRepository = {
   search,
   updateGroupByIds,
   recordPurchase,
+  revertPurchase,
 };

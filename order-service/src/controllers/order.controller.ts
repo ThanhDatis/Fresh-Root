@@ -4,6 +4,7 @@ import { orderService } from '../services/order.service';
 import { sendPaginated, sendSuccess } from '../utils/apiResponse';
 import { getServiceCallContext } from '../utils/requestContext';
 import type {
+  CancelOrderInput,
   ConfirmOrderInput,
   CreateOrderInput,
   ListOrdersQuery,
@@ -65,12 +66,26 @@ async function listOrderReturns(req: Request, res: Response): Promise<void> {
   sendSuccess(res, 200, 'Lấy lịch sử trả hàng thành công', { returns });
 }
 
+async function cancelOrder(req: Request, res: Response): Promise<void> {
+  const result = await orderService.cancelOrder(
+    req.order!,
+    req.body as CancelOrderInput,
+    req.user!,
+    getServiceCallContext(req),
+  );
+  const message = result.stockRestored
+    ? 'Hủy hóa đơn thành công'
+    : 'Đã hủy hóa đơn nhưng chưa chắc tồn kho được hoàn đủ — vui lòng kiểm tra tồn kho';
+  sendSuccess(res, 200, message, result);
+}
+
 export const orderController = {
   createDraft,
   listMyDrafts,
   updateDraft,
   deleteDraft,
   confirmOrder,
+  cancelOrder,
   listOrders,
   getOrderDetail,
   listOrderReturns,

@@ -3,10 +3,12 @@ import { Router } from 'express';
 import { orderController } from '../controllers/order.controller';
 import { requireOrderAccess } from '../middlewares/requireOrderAccess.middleware';
 import { requireOrderStatus } from '../middlewares/requireOrderStatus.middleware';
+import { requireRole } from '../middlewares/requireRole.middleware';
 import { validate } from '../middlewares/validate.middleware';
 import { validateObjectId } from '../middlewares/validateObjectId.middleware';
 import { verifyToken } from '../middlewares/verifyToken.middleware';
 import {
+  cancelOrderSchema,
   confirmOrderSchema,
   createOrderSchema,
   listOrdersQuerySchema,
@@ -306,6 +308,96 @@ router.post(
   validate(confirmOrderSchema),
   requireOrderAccess,
   orderController.confirmOrder,
+);
+
+/**
+ * @swagger
+ * /orders/{id}/cancel:
+ *   post:
+ *     tags: [Order]
+ *     summary: Hủy hóa đơn (chỉ Admin) — chỉ khi completed và chưa có phiếu trả hàng, hoàn lại tồn kho
+ *     description: |
+ *       - Bấm đúp / gọi trùng: chỉ 1 request hoàn kho, request còn lại nhận ORDER_ALREADY_CANCELLED.
+ *       - data.stockRestored = false: hóa đơn ĐÃ bị hủy nhưng chưa chắc tồn kho được cộng lại đủ
+ *         (product-service lỗi giữa chừng hoặc không phản hồi) → FE hiện cảnh báo, Admin kiểm tra tồn kho.
+ *       - Thu ngân muốn hoàn hàng cho khách → dùng luồng Trả hàng.
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [cancelReason]
+ *             properties:
+ *               cancelReason: { type: string, maxLength: 500, example: 'Nhập sai sản phẩm' }
+ *     responses:
+ *       200:
+ *         description: Đã hủy hóa đơn
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 success: { type: boolean, example: true }
+ *                 message: { type: string }
+ *                 data:
+ *                   type: object
+ *                   properties:
+ *                     order: { $ref: '#/components/schemas/Order' }
+ *                     stockRestored:
+ *                       type: boolean
+ *                       description: false = cần Admin kiểm tra tồn kho
+ *       400:
+ *         description: Thiếu lý do hủy (VALIDATION_FAILED)
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/ApiErrorResponse'
+ *       403:
+ *         description: Không phải Admin (AUTH_FORBIDDEN)
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/ApiErrorResponse'
+ *       404:
+ *         description: Không tìm thấy hóa đơn (ORDER_NOT_FOUND)
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/ApiErrorResponse'
+ *       409:
+ *         description: Hóa đơn vừa bị thay đổi ở nơi khác (ORDER_STATE_CONFLICT)
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/ApiErrorResponse'
+ *       422:
+ *         description: ORDER_ALREADY_CANCELLED, ORDER_INVALID_STATUS_FOR_CANCEL (chưa thanh toán), ORDER_HAS_RETURNS (đã có phiếu trả hàng)
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/ApiErrorResponse'
+ *       502:
+ *         description: product-service từ chối hoàn kho trước khi đụng vào kho (PRODUCT_SERVICE_ERROR) — hóa đơn CHƯA bị hủy, có thể thử lại
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/ApiErrorResponse'
+ */
+router.post(
+  '/:id/cancel',
+  requireRole('admin'),
+  validateObjectId('id'),
+  validate(cancelOrderSchema),
+  requireOrderAccess,
+  orderController.cancelOrder,
 );
 
 /**
