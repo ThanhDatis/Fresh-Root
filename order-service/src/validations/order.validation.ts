@@ -154,3 +154,13 @@ export const listOrdersQuerySchema = z
     path: ['from'],
   });
 export type ListOrdersQuery = z.infer<typeof listOrdersQuerySchema>;
+
+// Cancel order schema (Admin) — lý do bắt buộc để truy vết
+export const cancelOrderSchema = z.object({
+  cancelReason: z
+    .string()
+    .trim()
+    .min(1, 'Phải nhập lý do hủy hóa đơn')
+    .max(500),
+});
+export type CancelOrderInput = z.infer<typeof cancelOrderSchema>;
