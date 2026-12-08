@@ -29,6 +29,7 @@ import { allocateOrderDiscount, calcGrossAmount } from '../utils/money';
 import type { ServiceCallContext } from '../utils/requestContext';
 import { generateCode } from '../utils/sequence';
 import type {
+  CancelOrderInput,
   ConfirmOrderInput,
   CreateOrderInput,
   ListOrdersQuery,
@@ -791,12 +792,176 @@ async function listOrderReturns(
   return returnRecordRepository.findByOrderId(order._id);
 }
 
+// ---------- Hoàn kho (dùng chung cho Hủy và Trả hàng) ----------
+
+// - restored:    product-service xác nhận đã cộng kho
+// - not_applied: chắc chắn CHƯA cộng gì → an toàn để hoàn tác phía order-service
+// - uncertain:   có thể đã cộng một phần hoặc toàn bộ → KHÔNG hoàn tác, để Admin đối soát
+export type RestockOutcome = 'restored' | 'not_applied' | 'uncertain';
+
+// product-service chạy verifyToken + validate TRƯỚC khi đụng vào kho, nên 400/401/403 = chưa cộng gì.
+// Lỗi khác thì không chắc: `sale_return` KHÔNG tự hoàn tác khi lỗi giữa lô (VD 404 đơn vị bị xóa ở dòng thứ 3
+// thì 2 dòng đầu đã được cộng), và không có phản hồi thì không biết gì
+const STATUSES_BEFORE_STOCK_CHANGE = new Set([400, 401, 403]);
+
+async function restockItems(
+  orderId: Types.ObjectId,
+  items: StockAdjustItem[],
+  context: ServiceCallContext,
+): Promise<RestockOutcome> {
+  try {
+    await productServiceClient.bulkAdjustStock('sale_return', items, context);
+    return 'restored';
+  } catch (error) {
+    if (
+      error instanceof ProductServiceResponseError &&
+      STATUSES_BEFORE_STOCK_CHANGE.has(error.status)
+    ) {
+      return 'not_applied';
+    }
+    logger.error(
+      { err: error, orderId: orderId.toString(), items },
+      'Hoàn kho không rõ kết quả (có thể đã cộng một phần) — cần Admin đối soát tồn kho',
+    );
+    return 'uncertain';
+  }
+}
+
+// ---------- Hủy hóa đơn (order-service.md mục 4.4) — chỉ Admin ----------
+
+export interface CancelOrderResult {
+  order: OrderDocument;
+  // false = hóa đơn ĐÃ hủy nhưng chưa chắc kho được cộng lại đủ → FE hiện cảnh báo, Admin kiểm tra tồn kho
+  stockRestored: boolean;
+}
+
+function assertCancellable(
+  order: Pick<IOrder, 'status' | 'returnStatus'>,
+): void {
+  if (order.status === 'cancelled') {
+    throw new AppError(
+      422,
+      'Hóa đơn đã bị hủy trước đó',
+      'ORDER_ALREADY_CANCELLED',
+    );
+  }
+  if (order.status !== 'completed') {
+    throw new AppError(
+      422,
+      'Chỉ hủy được hóa đơn đã thanh toán',
+      'ORDER_INVALID_STATUS_FOR_CANCEL',
+    );
+  }
+  if (order.returnStatus !== 'none') {
+    throw new AppError(
+      422,
+      'Hóa đơn đã có phiếu trả hàng, không thể hủy — hãy xử lý qua luồng Trả hàng',
+      'ORDER_HAS_RETURNS',
+    );
+  }
+}
+
+async function revertCancellation(orderId: Types.ObjectId): Promise<void> {
+  try {
+    await orderRepository.findOneAndUpdateVersioned(
+      { _id: orderId, status: 'cancelled' },
+      {
+        $set: { status: 'completed' },
+        $unset: { cancelReason: '', cancelledBy: '', cancelledAt: '' },
+      },
+    );
+  } catch (error) {
+    logger.error(
+      { err: error, orderId: orderId.toString() },
+      'Không đưa được hóa đơn về completed sau khi hủy thất bại — cần Admin xử lý',
+    );
+  }
+}
+
+async function revertCustomerPurchase(order: OrderDocument): Promise<void> {
+  if (!order.customerId) {
+    return;
+  }
+  try {
+    await customerRepository.revertPurchase(
+      order.customerId,
+      order.totalAmount,
+    );
+  } catch (error) {
+    logger.warn(
+      { err: error, orderId: order._id.toString() },
+      'Không cập nhật được số liệu tổng hợp của khách hàng sau khi hủy',
+    );
+  }
+}
+
+async function cancelOrder(
+  order: OrderDocument,
+  input: CancelOrderInput,
+  user: RequestUser,
+  context: ServiceCallContext,
+): Promise<CancelOrderResult> {
+  // 1. Validate trước (lý do đã qua zod, quyền Admin đã qua requireRole)
+  assertCancellable(order);
+
+  // 2. Chiếm quyền completed → cancelled bằng 1 update nguyên tử (bấm đúp → chỉ 1 request hoàn kho).
+  //    findOneAndUpdateVersioned tăng __v → luồng Trả hàng đang chạy song song sẽ bị VersionError
+  const cancelled = await orderRepository.findOneAndUpdateVersioned(
+    { _id: order._id, status: 'completed', returnStatus: 'none' },
+    {
+      $set: {
+        status: 'cancelled',
+        cancelReason: input.cancelReason,
+        cancelledBy: user.userId,
+        cancelledAt: new Date(),
+      },
+    },
+  );
+  if (!cancelled) {
+    const current = await orderRepository.findById(order._id);
+    if (!current) {
+      throw new AppError(404, 'Không tìm thấy hóa đơn', 'ORDER_NOT_FOUND');
+    }
+    assertCancellable(current);
+    // Vẫn completed + none mà không khớp → vừa bị đổi rồi đổi lại, để FE tải lại cho chắc
+    throw new AppError(
+      409,
+      'Hóa đơn vừa bị thay đổi ở nơi khác, vui lòng tải lại',
+      'ORDER_STATE_CONFLICT',
+    );
+  }
+
+  // 3. Hoàn kho
+  const restock = await restockItems(
+    cancelled._id,
+    toStockItems(cancelled.items),
+    context,
+  );
+  if (restock === 'not_applied') {
+    await revertCancellation(cancelled._id);
+    throw new AppError(
+      502,
+      'Không hoàn được tồn kho nên chưa hủy hóa đơn, vui lòng thử lại',
+      'PRODUCT_SERVICE_ERROR',
+    );
+  }
+
+  // 4. [TODO — cashbook-service] Ghi Chi totalAmount vào quỹ cancelled.fundType (order-service.md 4.4 bước 4).
+  //    Khi tích hợp: ghi sổ quỹ lỗi → trừ kho lại ('sale') nếu restock === 'restored', rồi revertCancellation()
+
+  // 5. Số liệu khách hàng (best-effort)
+  await revertCustomerPurchase(cancelled);
+
+  return { order: cancelled, stockRestored: restock === 'restored' };
+}
+
 export const orderService = {
   createDraft,
   listMyDrafts,
   updateDraft,
   deleteDraft,
   confirmOrder,
+  cancelOrder,
   listOrders,
   getOrderDetail,
   listOrderReturns,
