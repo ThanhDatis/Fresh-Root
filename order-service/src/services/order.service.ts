@@ -25,7 +25,12 @@ import {
   type ReturnRecordDocument,
 } from '../repositories/returnRecord.repository';
 import type { ApiError, Pagination } from '../types/apiResponse.types';
-import { allocateOrderDiscount, calcGrossAmount } from '../utils/money';
+import {
+  allocateOrderDiscount,
+  calcGrossAmount,
+  calcRefundAmount,
+  roundQuantity,
+} from '../utils/money';
 import type { ServiceCallContext } from '../utils/requestContext';
 import { generateCode } from '../utils/sequence';
 import type {
@@ -34,6 +39,7 @@ import type {
   CreateOrderInput,
   ListOrdersQuery,
   NewOrderItemInput,
+  ReturnOrderInput,
   UpdateOrderInput,
 } from '../validations/order.validation';
 
@@ -63,6 +69,23 @@ interface OrderTotals {
 
 function validationError(errors: ApiError[]): AppError {
   return new AppError(400, 'Dữ liệu không hợp lệ', 'VALIDATION_FAILED', errors);
+}
+
+// Khóa lạc quan: schema bật optimisticConcurrency nên save() lọc theo __v đã đọc và tăng __v.
+// Request khác vừa đổi đơn (save khác, hoặc findOneAndUpdateVersioned của confirm/cancel) → VersionError
+async function saveWithVersionCheck(order: OrderDocument): Promise<void> {
+  try {
+    await order.save();
+  } catch (error) {
+    if (error instanceof mongoose.Error.VersionError) {
+      throw new AppError(
+        409,
+        'Hóa đơn vừa bị thay đổi ở nơi khác, vui lòng tải lại',
+        'ORDER_STATE_CONFLICT',
+      );
+    }
+    throw error;
+  }
 }
 
 // ---------- Lấy dữ liệu sản phẩm ----------
@@ -379,19 +402,7 @@ async function updateDraft(
     totalAmount: totals.totalAmount,
   });
 
-  // optimisticConcurrency: nếu đơn vừa bị request khác đổi (VD đang confirm → __v tăng) thì save() báo VersionError
-  try {
-    await order.save();
-  } catch (error) {
-    if (error instanceof mongoose.Error.VersionError) {
-      throw new AppError(
-        409,
-        'Hóa đơn vừa bị thay đổi ở nơi khác, vui lòng tải lại',
-        'ORDER_STATE_CONFLICT',
-      );
-    }
-    throw error;
-  }
+  await saveWithVersionCheck(order);
   return order;
 }
 
@@ -955,6 +966,248 @@ async function cancelOrder(
   return { order: cancelled, stockRestored: restock === 'restored' };
 }
 
+// ---------- Trả hàng (order-service.md mục 4.5) ----------
+
+export interface ReturnOrderResult {
+  returnRecord: ReturnRecordDocument;
+  order: OrderDocument;
+  // false = đã ghi nhận trả hàng nhưng chưa chắc kho được cộng lại đủ → FE cảnh báo, Admin đối soát
+  stockRestored: boolean;
+}
+
+interface ReturnLine {
+  item: IOrderItem; // dòng gốc của hóa đơn
+  quantity: number;
+  refundAmount: number;
+}
+
+function computeReturnStatus(
+  items: readonly IOrderItem[],
+): IOrder['returnStatus'] {
+  if (items.every((item) => item.returnedQuantity === item.quantity)) {
+    return 'full';
+  }
+  return items.some((item) => item.returnedQuantity > 0) ? 'partial' : 'none';
+}
+
+// Kiểm tra số lượng còn trả được và tính tiền hoàn — PHẢI chạy trước khi cộng dồn vào dòng
+function buildReturnLines(
+  order: OrderDocument,
+  input: ReturnOrderInput,
+): ReturnLine[] {
+  const itemById = new Map(
+    order.items.map((item) => [item._id.toString(), item]),
+  );
+
+  return input.items.map((entry, index) => {
+    const item = itemById.get(entry.orderItemId);
+    if (!item) {
+      throw validationError([
+        {
+          field: `items.${index}.orderItemId`,
+          message: 'Dòng không thuộc hóa đơn này',
+        },
+      ]);
+    }
+
+    const remaining = roundQuantity(item.quantity - item.returnedQuantity);
+    if (entry.quantity > remaining) {
+      throw new AppError(
+        422,
+        `"${item.productNameSnapshot}" chỉ còn ${remaining} ${item.unitName} có thể trả`,
+        'RETURN_QUANTITY_EXCEEDS',
+        [{ field: `items.${index}.quantity`, message: `Tối đa ${remaining}` }],
+      );
+    }
+
+    return {
+      item,
+      quantity: entry.quantity,
+      refundAmount: calcRefundAmount(item, entry.quantity),
+    };
+  });
+}
+
+// direction 1 = ghi nhận lần trả, -1 = gỡ lần trả. roundQuantity sau mỗi phép cộng để tránh 0.30000000000000004
+function applyReturnLines(
+  order: OrderDocument,
+  lines: readonly ReturnLine[],
+  direction: 1 | -1,
+): void {
+  for (const line of lines) {
+    const item = order.items.find((candidate) =>
+      candidate._id.equals(line.item._id),
+    );
+    if (!item) {
+      continue;
+    }
+    item.returnedQuantity = roundQuantity(
+      item.returnedQuantity + direction * line.quantity,
+    );
+    item.refundedAmount += direction * line.refundAmount;
+  }
+  order.returnStatus = computeReturnStatus(order.items);
+}
+
+// Đọc lại bản mới nhất rồi gỡ đúng lần trả này — không dùng lại document cũ đã save
+async function revertReturnLines(
+  orderId: Types.ObjectId,
+  lines: readonly ReturnLine[],
+): Promise<void> {
+  try {
+    const fresh = await orderRepository.findById(orderId);
+    if (!fresh) {
+      return;
+    }
+    applyReturnLines(fresh, lines, -1);
+    await fresh.save();
+  } catch (error) {
+    logger.error(
+      { err: error, orderId: orderId.toString() },
+      'Không gỡ được số lượng trả hàng sau khi hoàn kho thất bại — cần Admin xử lý',
+    );
+  }
+}
+
+async function recordCustomerRefund(
+  order: OrderDocument,
+  amount: number,
+): Promise<void> {
+  if (!order.customerId || amount === 0) {
+    return;
+  }
+  try {
+    await customerRepository.recordRefund(order.customerId, amount);
+  } catch (error) {
+    logger.warn(
+      { err: error, orderId: order._id.toString() },
+      'Không cập nhật được số liệu tổng hợp của khách hàng sau khi trả hàng',
+    );
+  }
+}
+
+async function returnOrder(
+  order: OrderDocument,
+  input: ReturnOrderInput,
+  user: RequestUser,
+  context: ServiceCallContext,
+): Promise<ReturnOrderResult> {
+  // 1. Idempotent theo requestId: bấm đúp / retry mạng sau khi đã thành công → trả lại đúng phiếu cũ
+  const existing = await returnRecordRepository.findByRequestId(
+    input.requestId,
+  );
+  if (existing) {
+    if (!existing.orderId.equals(order._id)) {
+      throw new AppError(
+        409,
+        'requestId đã được dùng cho một hóa đơn khác',
+        'RETURN_REQUEST_ID_CONFLICT',
+      );
+    }
+    return {
+      returnRecord: existing,
+      order,
+      stockRestored: existing.stockRestored,
+    };
+  }
+
+  if (order.status !== 'completed' || order.returnStatus === 'full') {
+    throw new AppError(
+      422,
+      'Chỉ trả hàng được cho hóa đơn đã thanh toán và chưa trả hết',
+      'ORDER_INVALID_STATUS_FOR_RETURN',
+    );
+  }
+
+  // 2–3. Kiểm tra số lượng còn trả được + tính tiền hoàn lũy kế
+  const lines = buildReturnLines(order, input);
+
+  // 4. Ghi nhận trên hóa đơn bằng khóa lạc quan: 2 lần trả song song (khác requestId) → lần sau nhận 409,
+  //    tải lại thì sẽ thấy số lượng còn lại đúng thực tế. Hủy hóa đơn song song cũng làm lần này nhận 409
+  applyReturnLines(order, lines, 1);
+  await saveWithVersionCheck(order);
+
+  // 5. Hoàn kho
+  const restock = await restockItems(
+    order._id,
+    lines.map((line) => ({
+      productId: line.item.productId,
+      unitName: line.item.unitName,
+      quantity: line.quantity,
+    })),
+    context,
+  );
+  if (restock === 'not_applied') {
+    await revertReturnLines(order._id, lines);
+    throw new AppError(
+      502,
+      'Không hoàn được tồn kho nên chưa ghi nhận trả hàng, vui lòng thử lại',
+      'PRODUCT_SERVICE_ERROR',
+    );
+  }
+
+  const totalRefundAmount = lines.reduce(
+    (sum, line) => sum + line.refundAmount,
+    0,
+  );
+  const refundFundType =
+    input.refundMethod === 'cash'
+      ? (input.refundFundType ?? order.fundType ?? 'cash')
+      : undefined;
+
+  // 6. [TODO — cashbook-service] refundMethod = 'cash' → ghi Chi totalRefundAmount vào quỹ refundFundType
+  //    (order-service.md 4.5 bước 6); 'debt_deduction' → không ghi sổ quỹ.
+  //    Khi tích hợp: ghi sổ quỹ lỗi → trừ kho lại ('sale') nếu restock === 'restored', rồi revertReturnLines()
+
+  // 7. Tạo phiếu trả hàng
+  let returnRecord: ReturnRecordDocument;
+  try {
+    returnRecord = await returnRecordRepository.create({
+      returnCode: await generateCode('return'),
+      requestId: input.requestId,
+      orderId: order._id,
+      orderCodeSnapshot: order.orderCode ?? '',
+      items: lines.map((line) => ({
+        orderItemId: line.item._id,
+        productId: line.item.productId,
+        productNameSnapshot: line.item.productNameSnapshot,
+        unitName: line.item.unitName,
+        unitPriceSnapshot: line.item.unitPriceSnapshot,
+        quantity: line.quantity,
+        refundAmount: line.refundAmount,
+      })),
+      totalRefundAmount,
+      reason: input.reason,
+      ...(input.reasonNote !== undefined
+        ? { reasonNote: input.reasonNote }
+        : {}),
+      refundMethod: input.refundMethod,
+      ...(refundFundType !== undefined ? { refundFundType } : {}),
+      employeeId: user.userId,
+      employeeNameSnapshot: user.fullName ?? EMPLOYEE_NAME_FALLBACK,
+      stockRestored: restock === 'restored',
+    });
+  } catch (error) {
+    // Hóa đơn đã ghi nhận + kho đã cộng nhưng không có phiếu → log đủ dữ liệu để Admin lập lại phiếu
+    logger.error(
+      {
+        err: error,
+        orderId: order._id.toString(),
+        requestId: input.requestId,
+        items: input.items,
+        totalRefundAmount,
+      },
+      'Đã ghi nhận trả hàng nhưng KHÔNG tạo được phiếu trả hàng — cần Admin lập lại phiếu',
+    );
+    throw error;
+  }
+
+  // 8. Số liệu khách hàng (best-effort)
+  await recordCustomerRefund(order, totalRefundAmount);
+
+  return { returnRecord, order, stockRestored: restock === 'restored' };
+}
+
 export const orderService = {
   createDraft,
   listMyDrafts,
@@ -962,6 +1215,7 @@ export const orderService = {
   deleteDraft,
   confirmOrder,
   cancelOrder,
+  returnOrder,
   listOrders,
   getOrderDetail,
   listOrderReturns,
