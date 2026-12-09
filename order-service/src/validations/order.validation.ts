@@ -1,10 +1,13 @@
 import { z } from 'zod';
 
 import {
+  FUND_TYPES,
   ORDER_HISTORY_STATUSES,
   ORDER_MAX_ITEMS,
   ORDER_SORTS,
   PAYMENT_METHODS,
+  REFUND_METHODS,
+  RETURN_REASONS,
   RETURN_STATUSES,
   SALE_MODES,
 } from '../constants/order.constants';
@@ -164,3 +167,45 @@ export const cancelOrderSchema = z.object({
     .max(500),
 });
 export type CancelOrderInput = z.infer<typeof cancelOrderSchema>;
+
+// Return order schema — requestId do FE sinh (UUID) cho MỖI lần bấm "Trả hàng", gửi lại đúng requestId khi retry
+export const returnOrderSchema = z
+  .object({
+    requestId: z.uuid('requestId phải là UUID'),
+    items: z
+      .array(
+        z.object({
+          orderItemId: objectIdSchema('orderItemId'),
+          quantity: quantitySchema,
+        }),
+      )
+      .min(1, 'Phải chọn ít nhất 1 dòng để trả')
+      .max(ORDER_MAX_ITEMS, `Tối đa ${ORDER_MAX_ITEMS} dòng`),
+    reason: z.enum(RETURN_REASONS),
+    reasonNote: z.string().trim().max(500).optional(),
+    refundMethod: z.enum(REFUND_METHODS),
+    // Chỉ dùng khi refundMethod = cash; bỏ trống → lấy theo quỹ đã nhận tiền lúc thanh toán
+    refundFundType: z.enum(FUND_TYPES).optional(),
+  })
+  .superRefine((data, ctx) => {
+    const seen = new Set<string>();
+    data.items.forEach((item, index) => {
+      if (seen.has(item.orderItemId)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['items', index, 'orderItemId'],
+          message: 'Mỗi dòng chỉ được xuất hiện 1 lần — hãy gộp số lượng',
+        });
+      }
+      seen.add(item.orderItemId);
+    });
+
+    if (data.reason === 'other' && !data.reasonNote) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['reasonNote'],
+        message: 'Lý do "Khác" phải kèm ghi chú',
+      });
+    }
+  });
+export type ReturnOrderInput = z.infer<typeof returnOrderSchema>;
