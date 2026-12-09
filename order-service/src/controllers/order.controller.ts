@@ -8,6 +8,7 @@ import type {
   ConfirmOrderInput,
   CreateOrderInput,
   ListOrdersQuery,
+  ReturnOrderInput,
   UpdateOrderInput,
 } from '../validations/order.validation';
 
@@ -79,6 +80,19 @@ async function cancelOrder(req: Request, res: Response): Promise<void> {
   sendSuccess(res, 200, message, result);
 }
 
+async function returnOrder(req: Request, res: Response): Promise<void> {
+  const result = await orderService.returnOrder(
+    req.order!,
+    req.body as ReturnOrderInput,
+    req.user!,
+    getServiceCallContext(req),
+  );
+  const message = result.stockRestored
+    ? 'Trả hàng thành công'
+    : 'Đã ghi nhận trả hàng nhưng chưa chắc tồn kho được hoàn đủ — vui lòng kiểm tra tồn kho';
+  sendSuccess(res, 201, message, result);
+}
+
 export const orderController = {
   createDraft,
   listMyDrafts,
@@ -86,6 +100,7 @@ export const orderController = {
   deleteDraft,
   confirmOrder,
   cancelOrder,
+  returnOrder,
   listOrders,
   getOrderDetail,
   listOrderReturns,

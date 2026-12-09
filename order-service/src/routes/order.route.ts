@@ -12,6 +12,7 @@ import {
   confirmOrderSchema,
   createOrderSchema,
   listOrdersQuerySchema,
+  returnOrderSchema,
   updateOrderSchema,
 } from '../validations/order.validation';
 
@@ -398,6 +399,86 @@ router.post(
   validate(cancelOrderSchema),
   requireOrderAccess,
   orderController.cancelOrder,
+);
+
+/**
+ * @swagger
+ * /orders/{id}/return:
+ *   post:
+ *     tags: [Return]
+ *     summary: Trả hàng — trả một phần hoặc toàn bộ, hoàn tồn kho, tạo phiếu trả (Thu ngân với đơn của mình, Admin mọi đơn)
+ *     description: |
+ *       - requestId: FE sinh UUID MỚI cho mỗi lần bấm "Trả hàng" và gửi lại ĐÚNG requestId đó khi retry.
+ *         Gửi trùng requestId → trả lại đúng phiếu đã tạo (không trả hàng 2 lần).
+ *       - Tiền hoàn tính theo số khách thực trả (đã trừ giảm giá dòng và phần giảm giá hóa đơn), tính lũy kế.
+ *       - Nhận 409 ORDER_STATE_CONFLICT: hóa đơn vừa bị thay đổi (lần trả khác / bị hủy) → tải lại hóa đơn rồi thử lại.
+ *       - data.stockRestored = false: đã ghi nhận trả hàng nhưng chưa chắc tồn kho được cộng đủ → cảnh báo, Admin kiểm tra.
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             $ref: '#/components/schemas/ReturnCreateRequest'
+ *     responses:
+ *       201:
+ *         description: Trả hàng thành công (hoặc gửi trùng requestId — trả lại phiếu cũ)
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 success: { type: boolean, example: true }
+ *                 message: { type: string }
+ *                 data:
+ *                   type: object
+ *                   properties:
+ *                     returnRecord: { $ref: '#/components/schemas/ReturnRecord' }
+ *                     order: { $ref: '#/components/schemas/Order' }
+ *                     stockRestored: { type: boolean }
+ *       400:
+ *         description: Dữ liệu không hợp lệ — requestId sai, trùng dòng, orderItemId không thuộc hóa đơn, lý do "other" thiếu ghi chú (VALIDATION_FAILED)
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/ApiErrorResponse'
+ *       404:
+ *         description: Không tìm thấy hoặc không có quyền (ORDER_NOT_FOUND)
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/ApiErrorResponse'
+ *       409:
+ *         description: Hóa đơn vừa bị thay đổi (ORDER_STATE_CONFLICT), requestId đã dùng cho hóa đơn khác (RETURN_REQUEST_ID_CONFLICT)
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/ApiErrorResponse'
+ *       422:
+ *         description: Hóa đơn chưa thanh toán / đã hủy / đã trả hết (ORDER_INVALID_STATUS_FOR_RETURN), trả vượt số còn lại (RETURN_QUANTITY_EXCEEDS)
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/ApiErrorResponse'
+ *       502:
+ *         description: product-service từ chối hoàn kho trước khi đụng vào kho (PRODUCT_SERVICE_ERROR) — CHƯA ghi nhận trả hàng, thử lại được
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/ApiErrorResponse'
+ */
+router.post(
+  '/:id/return',
+  validateObjectId('id'),
+  validate(returnOrderSchema),
+  requireOrderAccess,
+  orderController.returnOrder,
 );
 
 /**
