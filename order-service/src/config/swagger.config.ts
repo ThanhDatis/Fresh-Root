@@ -277,7 +277,59 @@ const swaggerSpec = swaggerJSDoc({
             refundFundType: { type: 'string', enum: ['cash', 'bank'] },
             employeeId: { type: 'string' },
             employeeNameSnapshot: { type: 'string' },
+            stockRestored: {
+              type: 'boolean',
+              description:
+                'false = chưa chắc kho được cộng lại đủ, cần Admin đối soát',
+            },
             createdAt: { type: 'string', format: 'date-time' },
+          },
+        },
+        ReturnCreateRequest: {
+          type: 'object',
+          required: ['requestId', 'items', 'reason', 'refundMethod'],
+          properties: {
+            requestId: {
+              type: 'string',
+              format: 'uuid',
+              description:
+                'FE sinh mới cho mỗi lần bấm "Trả hàng", gửi lại đúng giá trị khi retry',
+            },
+            items: {
+              type: 'array',
+              minItems: 1,
+              items: {
+                type: 'object',
+                required: ['orderItemId', 'quantity'],
+                properties: {
+                  orderItemId: {
+                    type: 'string',
+                    description: '_id của dòng trong order.items',
+                  },
+                  quantity: {
+                    type: 'number',
+                    description:
+                      '> 0, tối đa 3 chữ số thập phân, không vượt số còn trả được',
+                  },
+                },
+              },
+            },
+            reason: {
+              type: 'string',
+              enum: ['defective', 'changed_mind', 'wrong_delivery', 'other'],
+            },
+            reasonNote: {
+              type: 'string',
+              maxLength: 500,
+              description: 'Bắt buộc khi reason = other',
+            },
+            refundMethod: { type: 'string', enum: ['cash', 'debt_deduction'] },
+            refundFundType: {
+              type: 'string',
+              enum: ['cash', 'bank'],
+              description:
+                'Chỉ dùng khi refundMethod = cash; bỏ trống → quỹ đã nhận tiền lúc thanh toán',
+            },
           },
         },
 

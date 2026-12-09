@@ -38,6 +38,9 @@ export interface IReturnRecord {
   employeeId: string;
   employeeNameSnapshot: string;
 
+  // false = hàng đã ghi nhận trả nhưng chưa chắc kho được cộng lại đủ → Admin đối soát (lọc theo field này)
+  stockRestored: boolean;
+
   createdAt: Date;
 }
 
@@ -72,6 +75,8 @@ const returnRecordSchema = new Schema<IReturnRecord>(
 
     employeeId: { type: String, required: true },
     employeeNameSnapshot: { type: String, required: true },
+
+    stockRestored: { type: Boolean, default: true },
   },
   // Phiếu trả hàng không bao giờ sửa sau khi tạo → chỉ cần createdAt
   { timestamps: { createdAt: true, updatedAt: false } },

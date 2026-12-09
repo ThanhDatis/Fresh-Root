@@ -207,6 +207,14 @@ async function revertPurchase(
   );
 }
 
+// Trả hàng: chỉ trừ chi tiêu ròng, orderCount giữ nguyên (hóa đơn vẫn là 1 lần mua)
+async function recordRefund(
+  id: string | Types.ObjectId,
+  amount: number,
+): Promise<void> {
+  await CustomerModel.updateOne({ _id: id }, { $inc: { totalSpent: -amount } });
+}
+
 export const customerRepository = {
   create,
   findById,
@@ -219,4 +227,5 @@ export const customerRepository = {
   updateGroupByIds,
   recordPurchase,
   revertPurchase,
+  recordRefund,
 };
